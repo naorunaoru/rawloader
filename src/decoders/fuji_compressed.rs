@@ -42,6 +42,12 @@ const XTRANS_CFA: [[u8; 6]; 6] = [
     [0, 2, 1, 2, 0, 1],  // R B G B R G
 ];
 
+// Bayer RGGB CFA at phase (0,0) — 0=R, 1=G, 2=B
+const BAYER_CFA: [[u8; 2]; 2] = [
+    [0, 1],  // R G
+    [1, 2],  // G B
+];
+
 // Color line ranges: (start, count) for R, G, B
 const COLOR_RANGES: [(usize, usize); 3] = [(R0, 5), (G0, 8), (B0, 5)];
 
@@ -49,6 +55,7 @@ const COLOR_RANGES: [(usize, usize); 3] = [(R0, 5), (G0, 8), (B0, 5)];
 // Fuji header
 // ---------------------------------------------------------------------------
 struct FujiHeader {
+    raw_type: u8,
     raw_bits: usize,
     raw_height: usize,
     raw_width: usize,
@@ -147,7 +154,20 @@ fn empty_qtable() -> FujiQTable {
 
 impl FujiParams {
     fn new(header: &FujiHeader) -> Result<FujiParams, String> {
-        let line_width = (header.block_size * 2) / 3;
+        if header.raw_bits != 12 && header.raw_bits != 14 && header.raw_bits != 16 {
+            return Err(format!("RAF compressed: unsupported raw_bits={}", header.raw_bits));
+        }
+        let line_width = if header.raw_type == 16 {
+            if header.block_size % 3 != 0 {
+                return Err(format!("RAF compressed: invalid X-Trans block_size={}", header.block_size));
+            }
+            (header.block_size * 2) / 3
+        } else {
+            if header.block_size % 2 != 0 {
+                return Err(format!("RAF compressed: invalid Bayer block_size={}", header.block_size));
+            }
+            header.block_size >> 1
+        };
         let min_value = 0x40i32;
         let max_value = (1i32 << header.raw_bits) - 1;
 
@@ -538,7 +558,7 @@ fn decode_odd<const LOSSLESS: bool>(
 
 /// Decodes one 6-row MCU line. In each row, odd samples trail the even ones by 4 columns; both
 /// colour lines of the row share one bitstream, interleaved per column.
-fn xtrans_decode_block<const LOSSLESS: bool>(
+fn decode_block<const LOSSLESS: bool, const XTRANS: bool>(
     reader: &mut FujiBits,
     params: &FujiParams,
     lines: &mut [i32],
@@ -554,10 +574,14 @@ fn xtrans_decode_block<const LOSSLESS: bool>(
         let (c0, c1) = ROW_LINES[row];
         let ge = &mut grad_even[row % 3];
         let go = &mut grad_odd[row % 3];
-        // Whether an even sample is interpolated rather than coded depends on the row, the
-        // component and the column's parity only.
-        let interp = [[is_interpolation(row, 0, 0), is_interpolation(row, 0, 1)],
-                      [is_interpolation(row, 1, 0), is_interpolation(row, 1, 1)]];
+        // For X-Trans, whether an even sample is interpolated rather than coded depends on the
+        // row, the component and the column's parity only. Bayer codes every even sample.
+        let interp = if XTRANS {
+            [[is_interpolation(row, 0, 0), is_interpolation(row, 0, 1)],
+             [is_interpolation(row, 1, 0), is_interpolation(row, 1, 1)]]
+        } else {
+            [[false, false], [false, false]]
+        };
 
         for i in 0..half_lw.min(4) {
             decode_even::<LOSSLESS>(pump, params, lines, stride, c0, i, interp[0][i & 1], ge);
@@ -603,7 +627,23 @@ fn xtrans_copy_map(strip_width: usize, stride: usize) -> Vec<[u32; 6]> {
     }).collect()
 }
 
-fn copy_line_to_xtrans(
+fn bayer_copy_map(strip_width: usize, stride: usize) -> Vec<[u32; 6]> {
+    (0..strip_width).map(|img_col| {
+        let buf_col = 1 + (img_col >> 1);
+        let mut rows = [0u32; 6];
+        for (mcu_row, entry) in rows.iter_mut().enumerate() {
+            let row = match BAYER_CFA[mcu_row & 1][img_col & 1] {
+                0 => R2 + (mcu_row >> 1),
+                1 => G2 + mcu_row,
+                _ => B2 + (mcu_row >> 1),
+            };
+            *entry = (row * stride + buf_col) as u32;
+        }
+        rows
+    }).collect()
+}
+
+fn copy_line_to_output(
     lines: &[i32],
     map: &[[u32; 6]],
     strip_offset_x: usize,
@@ -663,8 +703,13 @@ fn decode_strip(
 ) -> Result<(), String> {
     let stride = params.line_width + 2;
     let mut lines = vec![0i32; LTOTAL * stride];
-    // Only whole MCUs are copied out, as before.
-    let map = xtrans_copy_map(strip_width / 6 * 6, stride);
+    let is_xtrans = header.raw_type == 16;
+    // Only whole MCUs are copied out (6 px for X-Trans, 2 px for Bayer).
+    let map = if is_xtrans {
+        xtrans_copy_map(strip_width / 6 * 6, stride)
+    } else {
+        bayer_copy_map(strip_width / 2 * 2, stride)
+    };
 
     let init_gp = GradPair { value1: 0, value2: 0 };
     let init_fg = FujiGrads { grads: [init_gp; 41], lossy_grads: [[init_gp; 5]; 3] };
@@ -706,16 +751,17 @@ fn decode_strip(
             }
         }
 
-        if params.lossless {
-            xtrans_decode_block::<true>(&mut pump, params, &mut lines, stride, &mut grad_even, &mut grad_odd);
-        } else {
-            xtrans_decode_block::<false>(&mut pump, params, &mut lines, stride, &mut grad_even, &mut grad_odd);
+        match (params.lossless, is_xtrans) {
+            (true, true) => decode_block::<true, true>(&mut pump, params, &mut lines, stride, &mut grad_even, &mut grad_odd),
+            (false, true) => decode_block::<false, true>(&mut pump, params, &mut lines, stride, &mut grad_even, &mut grad_odd),
+            (true, false) => decode_block::<true, false>(&mut pump, params, &mut lines, stride, &mut grad_even, &mut grad_odd),
+            (false, false) => decode_block::<false, false>(&mut pump, params, &mut lines, stride, &mut grad_even, &mut grad_odd),
         }
         // A corrupt strip: its bitstream lost sync and ran off the end.
         if pump.overran() {
             return Err("RAF compressed: strip data ended early".to_string());
         }
-        copy_line_to_xtrans(&lines, &map, strip_offset_x, cur_line, out, out_width, out_height);
+        copy_line_to_output(&lines, &map, strip_offset_x, cur_line, out, out_width, out_height);
     }
     Ok(())
 }
@@ -723,11 +769,7 @@ fn decode_strip(
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-pub fn decode_fuji_compressed(src: &[u8], width: usize, height: usize, dummy: bool) -> Result<Vec<u16>, String> {
-    if dummy {
-        return Ok(vec![0; 1]);
-    }
-
+pub fn decode_fuji_compressed(src: &[u8], width: usize, height: usize, dummy: bool) -> Result<(Vec<u16>, u8), String> {
     // Parse header (big-endian, 16 bytes)
     if src.len() < 16 {
         return Err("RAF compressed: data too short".to_string());
@@ -745,8 +787,11 @@ pub fn decode_fuji_compressed(src: &[u8], width: usize, height: usize, dummy: bo
         0 => false,
         _ => return Err(format!("RAF compressed: unknown version={}", version)),
     };
-    if raw_type != 16 {
-        return Err(format!("RAF compressed: only X-Trans supported, got raw_type={}", raw_type));
+    if raw_type != 16 && raw_type != 0 {
+        return Err(format!("RAF compressed: unsupported raw_type={}", raw_type));
+    }
+    if dummy {
+        return Ok((vec![0; 1], raw_type));
     }
 
     let raw_bits = src[4] as usize;
@@ -761,7 +806,7 @@ pub fn decode_fuji_compressed(src: &[u8], width: usize, height: usize, dummy: bo
     }
 
     let header = FujiHeader {
-        raw_bits, raw_height, raw_width, block_size, blocks_in_row, total_lines, lossless,
+        raw_type, raw_bits, raw_height, raw_width, block_size, blocks_in_row, total_lines, lossless,
     };
     let mut params = FujiParams::new(&header)?;
 
@@ -812,7 +857,7 @@ pub fn decode_fuji_compressed(src: &[u8], width: usize, height: usize, dummy: bo
         let strip_width = if block + 1 < blocks_in_row {
             block_size
         } else {
-            raw_width - block_size * block
+            raw_width.saturating_sub(block_size * block)
         };
         let strip_offset_x = block_size * block;
 
@@ -823,7 +868,7 @@ pub fn decode_fuji_compressed(src: &[u8], width: usize, height: usize, dummy: bo
         data_off = strip_end;
     }
 
-    Ok(out)
+    Ok((out, raw_type))
 }
 
 #[cfg(test)]

@@ -1,0 +1,9 @@
+make = "FUJIFILM"
+model = "GFX100S"
+clean_make = "Fujifilm"
+clean_model = "GFX 100S"
+blackpoint = 0
+whitepoint = 0
+color_matrix = [16212, -8423, -1583, -4336, 12583, 1937, -195, 726, 6199]
+color_pattern = "RGGB"
+crops = [1,144,4,0]

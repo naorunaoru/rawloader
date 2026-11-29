@@ -6,4 +6,4 @@ blackpoint = 1024
 whitepoint = 16383
 color_matrix = [11434, -4948, -1210, -3746, 12042, 1903, -666, 1479, 5235]
 color_pattern = "RBGBRGGGRGGBGGBGGRBRGRBGGGBGGRGGRGGB"
-crops = [0,0,0,0]
+crops = [0,128,0,0]

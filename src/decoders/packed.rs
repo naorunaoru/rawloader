@@ -138,6 +138,48 @@ pub fn decode_12be_msb32(buf: &[u8], width: usize, height: usize, dummy: bool) -
   out
 }
 
+pub fn decode_14be_msb32(buf: &[u8], width: usize, height: usize, dummy: bool) -> Vec<u16> {
+  let mut out: Vec<u16> = alloc_image!(width, height, dummy);
+
+  for (o, i) in out.chunks_exact_mut(16).zip(buf.chunks_exact(28)) {
+    let w0 = LEu32(i,  0);
+    let w1 = LEu32(i,  4);
+    let w2 = LEu32(i,  8);
+    let w3 = LEu32(i, 12);
+    let w4 = LEu32(i, 16);
+    let w5 = LEu32(i, 20);
+    let w6 = LEu32(i, 24);
+
+    o[ 0] = (w0 >> 18) as u16;
+    o[ 1] = ((w0 >> 4) & 0x3fff) as u16;
+    o[ 2] = (((w0 & 0x0f) << 10) | (w1 >> 22)) as u16;
+    o[ 3] = ((w1 >> 8) & 0x3fff) as u16;
+    o[ 4] = (((w1 & 0xff) << 6) | (w2 >> 26)) as u16;
+    o[ 5] = ((w2 >> 12) & 0x3fff) as u16;
+    o[ 6] = (((w2 & 0x0fff) << 2) | (w3 >> 30)) as u16;
+    o[ 7] = ((w3 >> 16) & 0x3fff) as u16;
+    o[ 8] = ((w3 >> 2) & 0x3fff) as u16;
+    o[ 9] = (((w3 & 0x03) << 12) | (w4 >> 20)) as u16;
+    o[10] = ((w4 >> 6) & 0x3fff) as u16;
+    o[11] = (((w4 & 0x3f) << 8) | (w5 >> 24)) as u16;
+    o[12] = ((w5 >> 10) & 0x3fff) as u16;
+    o[13] = (((w5 & 0x03ff) << 4) | (w6 >> 28)) as u16;
+    o[14] = ((w6 >> 14) & 0x3fff) as u16;
+    o[15] = (w6 & 0x3fff) as u16;
+  }
+
+  let rem = out.len() % 16;
+  if rem > 0 {
+    let done = out.len() - rem;
+    let mut pump = BitPumpMSB32::new(&buf[(done / 16) * 28..]);
+    for px in &mut out[done..] {
+      *px = pump.get_bits(14) as u16;
+    }
+  }
+
+  out
+}
+
 pub fn decode_12le_wcontrol(buf: &[u8], width: usize, height: usize, dummy: bool) -> Vec<u16> {
   // Calulate expected bytes per line.
   let perline = width * 12 / 8 + ((width+2) / 10);
