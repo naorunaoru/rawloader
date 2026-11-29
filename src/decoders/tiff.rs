@@ -87,6 +87,7 @@ pub enum Tag {
   RafImageLength   = 0xF002,
   RafBitsPerSample = 0xF003,
   RafOffsets       = 0xF007,
+  RafBlackLevel    = 0xF00A,
   RafGeometricDistortion = 0xF00B,
   RafWBGRB         = 0xF00E,
   RafChromaticAberration = 0xF00F,

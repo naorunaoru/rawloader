@@ -1,0 +1,10 @@
+make = "FUJIFILM"
+model = "X-A10"
+clean_make = "Fujifilm"
+clean_model = "X-A10"
+blackpoint = 256
+whitepoint = 4094
+color_matrix = [11540, -4999, -991, -2949, 10963, 2278, -382, 1049, 5605]
+color_pattern = "RGGB"
+crops = [0,0,0,0]
+hints = ["jpeg32"]
